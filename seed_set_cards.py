@@ -55,6 +55,11 @@ import sys
 
 import requests
 
+from set_classifier import (
+    extract_card_number as classifier_extract_card_number,
+    is_sealed_by_name as classifier_is_sealed_by_name,
+)
+
 env_path = os.path.join(os.path.dirname(__file__), ".env")
 if os.path.exists(env_path):
     for line in open(env_path, "r", encoding="utf-8"):
@@ -68,6 +73,7 @@ SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABAS
 
 CARD_NUMBER_RE = re.compile(r"#(\d+[A-Za-z]*)\s*$")
 ALLOWED_LANGUAGES = ("en", "jp")
+SEALED_RULES = ("legacy", "keyword")
 
 
 def build_card_url_slug(product_name: str) -> str:
@@ -109,7 +115,8 @@ def extract_card_number(product_name: str) -> str | None:
     return m.group(1) if m else None
 
 
-def row_to_card(row, set_name, release_date, printed_total, language):
+def row_to_card(row, set_name, release_date, printed_total, language,
+                sealed_rule="legacy"):
     pc_id = row["id"].strip()
     console_name = row["console-name"].strip()
     product_name = row["product-name"].strip()
@@ -117,7 +124,16 @@ def row_to_card(row, set_name, release_date, printed_total, language):
         return None
 
     card_number = extract_card_number(product_name)
-    is_sealed = card_number is None
+    if sealed_rule == "keyword":
+        # Sealed iff the name has NO "#" marker at all (classifier regex
+        # returns None) AND is_sealed_by_name matches. A card like
+        # "Gengar #TG06" has a "#" so the first clause fails → not
+        # sealed. A card like "Mew R/RGB" has no "#" so the first clause
+        # passes, but is_sealed_by_name returns False → not sealed.
+        has_any_hash_token = classifier_extract_card_number(product_name) is not None
+        is_sealed = (not has_any_hash_token) and classifier_is_sealed_by_name(product_name)
+    else:
+        is_sealed = card_number is None
 
     row_out = {
         "card_slug": pc_id,
@@ -353,6 +369,14 @@ def main():
                         "flowing into the wrong set. Recommended for Japanese imports.")
     p.add_argument("--insert-only", action="store_true",
                    help="Skip rows whose card_slug already exists; never UPDATE.")
+    p.add_argument("--sealed-rule", choices=list(SEALED_RULES), default="legacy",
+                   help="How to decide is_sealed. "
+                        "'legacy' (default): a row is sealed iff its name has no "
+                        "trailing numeric #NN (unchanged original behaviour). "
+                        "'keyword': a row is sealed ONLY when its name carries no "
+                        "'#' marker of any kind AND matches the shared sealed-keyword "
+                        "list (set_classifier.is_sealed_by_name). Every other row "
+                        "is a card.")
     p.add_argument("--allow-language-reclassification", nargs="+", default=[],
                    metavar="PC_ID",
                    help="Block 5A-W-48D-FIX1 — explicit override for the "
@@ -393,15 +417,29 @@ def main():
                 skipped_console += 1
                 continue
             card = row_to_card(row, args.set_name, args.release_date,
-                               args.printed_total, args.language)
+                               args.printed_total, args.language,
+                               sealed_rule=args.sealed_rule)
             if card:
                 cards.append(card)
 
-    print(f"Parsed {len(cards)} rows from CSV (language={args.language!r})")
+    print(f"Parsed {len(cards)} rows from CSV (language={args.language!r}, "
+          f"sealed_rule={args.sealed_rule!r})")
     numbered = sum(1 for c in cards if c["card_number"])
     sealed = sum(1 for c in cards if c["is_sealed"])
-    print(f"  Singles (with #NN): {numbered}")
-    print(f"  Sealed  (no #NN):   {sealed}")
+    if args.sealed_rule == "keyword":
+        unnumbered_not_sealed = sum(
+            1 for c in cards if c["card_number"] is None and not c["is_sealed"]
+        )
+        print(f"  Numbered cards:          {numbered}")
+        print(f"  Unnumbered cards (not sealed): {unnumbered_not_sealed}")
+        print(f"  Sealed products:         {sealed}")
+    else:
+        print(f"  Singles (with #NN): {numbered}")
+        print(f"  Sealed  (no #NN):   {sealed}")
+    # Machine-readable marker so onboard_new_set.py can compare the
+    # seeder's sealed count against its own without parsing the human
+    # summary lines above. Emitted in both rules.
+    print(f"SEEDER_SEALED_COUNT={sealed}")
 
     if console_counts:
         print(f"  console-name distribution in the CSV:")

@@ -531,11 +531,48 @@ def db_cross_check(set_name: str, tcg_set_code: str | None) -> dict:
 # Seeder subprocess runner
 # ---------------------------------------------------------------------
 
+# Mirror of seed_set_cards.CARD_NUMBER_RE — trailing "#<digits>[A-Za-z]*".
+# Used by rows_without_plain_number() so the onboard report's section (b)
+# matches, name-for-name, the rows the seeder will persist with
+# card_number=NULL. Kept in sync by the --sealed-rule tests.
+_SEEDER_PLAIN_NUMBER_RE = re.compile(r"#(\d+[A-Za-z]*)\s*$")
+
+
+def rows_without_plain_number(rows: Iterable[dict]) -> list[dict]:
+    """Return every row whose product-name does NOT end in a plain
+    numeric #NN marker — i.e. the rows the seeder will persist with
+    card_number=NULL. Trainer Gallery "#TG06" style tokens are here
+    (TG06 is not pure-digit-leading) and no-# names ("Mew R/RGB",
+    "Basic Fire Energy") are here too. Order-preserving."""
+    out: list[dict] = []
+    for r in rows:
+        name = r.get("product_name", "")
+        if _SEEDER_PLAIN_NUMBER_RE.search(name) is None:
+            out.append(r)
+    return out
+
+
+_SEALED_COUNT_RE = re.compile(r"^SEEDER_SEALED_COUNT=(\d+)\s*$", re.MULTILINE)
+
+
+def parse_seeder_sealed_count(seeder_output: str) -> int | None:
+    """Pull the SEEDER_SEALED_COUNT=<n> marker out of a seeder subprocess
+    stdout. Returns None when the marker is absent — e.g. the seeder
+    failed before it got to the summary, or an older seeder is running
+    that does not emit the marker. The caller is expected to treat a
+    missing marker as a hard fail in --apply mode."""
+    m = _SEALED_COUNT_RE.search(seeder_output or "")
+    return int(m.group(1)) if m else None
+
+
 def run_seeder(csv_path: str, args, dry_run: bool) -> tuple[int, str]:
     """Invoke seed_set_cards.py as a subprocess. Always passes
     --require-console so a mislabelled CSV cannot leak into the DB
-    even if --apply is ever hand-invoked. --dry-run is used here only
-    when `dry_run` is True."""
+    even if --apply is ever hand-invoked. Always passes
+    --sealed-rule keyword so a row is marked sealed only when its name
+    has no '#' marker at all AND matches set_classifier's keyword list
+    — Trainer Gallery and RGB-style names stay cards. --dry-run is used
+    here only when `dry_run` is True."""
     cmd = [
         sys.executable,
         os.path.join(REPO_ROOT, "seed_set_cards.py"),
@@ -543,6 +580,7 @@ def run_seeder(csv_path: str, args, dry_run: bool) -> tuple[int, str]:
         "--set-name", args.set_name,
         "--require-console", args.console,
         "--language", args.language,
+        "--sealed-rule", "keyword",
     ]
     if args.release_date:
         cmd += ["--release-date", args.release_date]
@@ -965,6 +1003,38 @@ def main(argv=None) -> int:
     report.extend(_format_classification(cls, args.printed_total, args.expected_cards))
     report.append("")
 
+    # Section (a): every row that will be written as a sealed product
+    # under the keyword rule. Reviewable by name so a person can sanity-
+    # check that nothing surprising ends up in is_sealed=TRUE.
+    report.append("(a) Rows that will be written as sealed products")
+    report.append("------------------------------------------------")
+    if cls["sealed"]:
+        for r in cls["sealed"]:
+            report.append(f"  * {r['product_name']}")
+    else:
+        report.append("  (none)")
+    report.append("")
+
+    # Section (b): every card with no plain numeric #NN. Trainer Gallery
+    # tokens ("#TG06", "#GG16", "#SV058", "#RC24", "#H1") land here
+    # because the seeder's CARD_NUMBER_RE requires digits immediately
+    # after the "#". No-# names ("Mew R/RGB", "Basic Fire Energy") land
+    # here too. These rows will be written with card_number=NULL.
+    no_plain_number = rows_without_plain_number(rows)
+    # The sealed bucket is also card_number=NULL on the seeder side, but
+    # it is already shown in section (a). Exclude it here so section (b)
+    # is strictly the cards-side of the "no plain number" set.
+    sealed_ids = {r["pc_id"] for r in cls["sealed"]}
+    cards_without_plain_number = [r for r in no_plain_number if r["pc_id"] not in sealed_ids]
+    report.append("(b) Cards with no plain numeric #NN (Trainer Gallery + no-# cards)")
+    report.append("------------------------------------------------------------------")
+    if cards_without_plain_number:
+        for r in cards_without_plain_number:
+            report.append(f"  * {r['product_name']}")
+    else:
+        report.append("  (none)")
+    report.append("")
+
     # 4) Cross-checks
     warnings: list[str] = []
     if cls["total"] < args.min_rows:
@@ -1050,17 +1120,60 @@ def main(argv=None) -> int:
         return 6
 
     # 5) Seeder dry-run — run it even in apply mode first, for the log
+    # and for the sealed-count self-check (seeder vs job).
     report.append("seed_set_cards.py --dry-run output")
     report.append("----------------------------------")
+    seeder_sealed_count: int | None = None
+    seeder_dry_ran = False
     if not db_env_present():
         report.append("SKIPPED — SUPABASE_URL / SUPABASE_SERVICE_KEY not set. "
                       "The seeder refuses to run without them. "
                       "This is expected on a local workstation.")
     else:
         rc, out = run_seeder(csv_path, args, dry_run=True)
+        seeder_dry_ran = True
         report.append(f"(exit code {rc})")
         report.append(out)
+        seeder_sealed_count = parse_seeder_sealed_count(out)
     report.append("")
+
+    # Sealed-count self-check. The seeder's dry run under --sealed-rule
+    # keyword must produce the same sealed count as this job's own
+    # classify_rows() sealed bucket. A mismatch would mean the seeder's
+    # idea of "which rows are sealed" has drifted from set_classifier's
+    # — exactly the regression that put 30 Trainer Gallery cards into
+    # is_sealed=TRUE for Lost Origin.
+    job_sealed_count = len(cls["sealed"])
+    sealed_mismatch = False
+    if seeder_dry_ran:
+        report.append("Sealed-count self-check")
+        report.append("-----------------------")
+        report.append(f"  onboard job sealed count: {job_sealed_count}")
+        if seeder_sealed_count is None:
+            report.append("  seeder sealed count:     (MISSING — SEEDER_SEALED_COUNT marker "
+                          "not found in seeder output)")
+            sealed_mismatch = True
+        else:
+            report.append(f"  seeder sealed count:      {seeder_sealed_count}")
+            sealed_mismatch = (seeder_sealed_count != job_sealed_count)
+        if sealed_mismatch:
+            banner.append("!" * 72)
+            banner.append("!! HARD FAIL — seeder and onboarding job disagree on the sealed")
+            banner.append("!! count. Section (a) above lists the rows the job will mark as")
+            banner.append("!! sealed products; the seeder's dry-run output shows what IT would")
+            banner.append("!! mark as sealed. If these counts drift the --sealed-rule=keyword")
+            banner.append("!! wiring is broken and real-seeding would misclassify cards.")
+            banner.append("!!")
+            banner.append(f"!!   onboard job sealed count: {job_sealed_count}")
+            if seeder_sealed_count is None:
+                banner.append("!!   seeder sealed count:     (missing marker)")
+            else:
+                banner.append(f"!!   seeder sealed count:      {seeder_sealed_count}")
+            banner.append("!" * 72)
+            banner.append("")
+        else:
+            report.append("  OK: counts agree.")
+        report.append("")
 
     # 6) --apply tail
     # args.batch_file is a repo-relative forward-slash path; resolve
@@ -1069,6 +1182,16 @@ def main(argv=None) -> int:
     batch_abs = args.batch_file if os.path.isabs(args.batch_file) \
         else os.path.join(REPO_ROOT, args.batch_file.replace("/", os.sep))
     if args.apply:
+        # --apply must never run the real seeder past a sealed-count
+        # mismatch. The dry run above has already executed (in
+        # db_env_present() mode, which --apply guarantees), so we have
+        # a reliable comparison in hand before anything is written.
+        if sealed_mismatch:
+            report.append("Aborting before real seeder: sealed-count self-check failed (see banner).")
+            write_report(args.report, banner + report)
+            print("HARD FAIL — sealed-count mismatch. See report:",
+                  args.report, file=sys.stderr)
+            return 8
         # Write CSV to pc_csvs/ (we already wrote to out_dir which == pc_csvs/)
         # Append batch file
         append_status = append_console_to_batch(batch_abs, args.console)

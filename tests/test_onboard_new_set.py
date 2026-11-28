@@ -910,5 +910,319 @@ class TestMinRowsArg(unittest.TestCase):
         self.assertEqual(rc, 7)
 
 
+class TestSeederOutputParser(unittest.TestCase):
+    """parse_seeder_sealed_count pulls SEEDER_SEALED_COUNT=<n> out of
+    the seeder subprocess output. The onboarding self-check needs this
+    to decide whether to HARD FAIL or continue."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.onboard = _load("onboard_new_set", "onboard_new_set.py")
+
+    def test_simple_match(self):
+        out = "Parsed 200 rows from CSV\nSEEDER_SEALED_COUNT=25\nDRY RUN"
+        self.assertEqual(self.onboard.parse_seeder_sealed_count(out), 25)
+
+    def test_matches_last_occurrence_when_single(self):
+        out = "SEEDER_SEALED_COUNT=55\n"
+        self.assertEqual(self.onboard.parse_seeder_sealed_count(out), 55)
+
+    def test_returns_none_when_marker_missing(self):
+        out = "Parsed 200 rows from CSV\nSealed  (no #NN):   25\n"
+        self.assertIsNone(self.onboard.parse_seeder_sealed_count(out))
+
+    def test_returns_none_on_empty_input(self):
+        self.assertIsNone(self.onboard.parse_seeder_sealed_count(""))
+        self.assertIsNone(self.onboard.parse_seeder_sealed_count(None))
+
+    def test_zero_is_parsed_as_zero(self):
+        out = "SEEDER_SEALED_COUNT=0\n"
+        self.assertEqual(self.onboard.parse_seeder_sealed_count(out), 0)
+
+
+class TestRowsWithoutPlainNumber(unittest.TestCase):
+    """rows_without_plain_number mirrors seed_set_cards.CARD_NUMBER_RE —
+    returns every row the seeder would persist with card_number=NULL.
+    Trainer Gallery "#TG06" style tokens AND no-# names are both in."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.onboard = _load("onboard_new_set", "onboard_new_set.py")
+
+    def _rows(self, triples):
+        return [
+            {"pc_id": pid, "product_name": name, "loose_price": price}
+            for pid, name, price in triples
+        ]
+
+    def test_pure_numeric_hash_is_a_plain_number(self):
+        rows = self._rows([("1", "Giratina V #186", "")])
+        self.assertEqual(self.onboard.rows_without_plain_number(rows), [])
+
+    def test_trainer_gallery_hash_token_has_no_plain_number(self):
+        rows = self._rows([
+            ("1", "Gengar #TG06", ""),
+            ("2", "Some Card #GG16", ""),
+            ("3", "Radiant X #RC24", ""),
+        ])
+        got = self.onboard.rows_without_plain_number(rows)
+        self.assertEqual(len(got), 3)
+
+    def test_sv058_is_a_plain_number(self):
+        # "SV058" starts with digits, so seeder's CARD_NUMBER_RE matches
+        # and card_number="058". Not in "no plain number".
+        rows = self._rows([("1", "Card #SV058", "")])
+        # Actually the seeder regex is r"#(\d+[A-Za-z]*)\s*$" so it
+        # requires the FIRST char after "#" to be a digit. "SV058" fails
+        # that. Verify against the actual regex.
+        import re
+        m = re.compile(r"#(\d+[A-Za-z]*)\s*$").search("Card #SV058")
+        self.assertIsNone(m, "Seeder regex should NOT match #SV058 "
+                              "(leading alpha)")
+        got = self.onboard.rows_without_plain_number(rows)
+        self.assertEqual(len(got), 1)
+
+    def test_names_without_hash_have_no_plain_number(self):
+        rows = self._rows([
+            ("1", "Mew R/RGB", ""),
+            ("2", "Basic Fire Energy", ""),
+            ("3", "Booster Box", ""),
+        ])
+        got = self.onboard.rows_without_plain_number(rows)
+        self.assertEqual(len(got), 3)
+
+
+class TestSealedCountSelfCheck(unittest.TestCase):
+    """onboard_new_set.main() uses parse_seeder_sealed_count() to compare
+    the seeder's sealed count with its own cls["sealed"] count. In
+    --apply mode a mismatch aborts BEFORE the real seeder runs.
+
+    These tests go through main() by stubbing run_seeder, _http_get, and
+    db_env_present so no network / Supabase calls are made. The point
+    is to prove the comparison is wired at the right place."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.onboard = _load("onboard_new_set", "onboard_new_set.py")
+
+    def setUp(self):
+        self._saved_get = self.onboard._http_get
+        self._saved_seeder = self.onboard.run_seeder
+        self._saved_db_env = self.onboard.db_env_present
+        # 5 rows: 1 sealed ("Booster Box"), 4 numbered singles. The
+        # --min-rows floor is 5, so the fixture matches it exactly.
+        # Numbers 1..4 keep gap count at 0 so the INCOMPLETE guard
+        # does not fire before the sealed-count check runs.
+        rows_html = ""
+        for i, name in enumerate(["Pikachu #1", "Raichu #2", "Charmander #3",
+                                   "Squirtle #4", "Booster Box"], start=1):
+            rows_html += (
+                f"<tr id=\"product-{i}\" data-product=\"{i}\">"
+                f"<td class=\"title\"><a>{name}</a></td>"
+                f"<td class=\"price numeric used_price\">"
+                f"<span class=\"js-price\">$1</span></td></tr>"
+            )
+        html = (
+            "<html><head><title>Pokemon Fakeset Card Prices</title></head>"
+            "<body><table id=\"games_table\"><tbody>"
+            + rows_html +
+            "</tbody></table></body></html>"
+        )
+        self.onboard._http_get = lambda url, _html=html: _html
+        # Pretend db env is present so the seeder dry-run path runs.
+        self.onboard.db_env_present = lambda: True
+
+    def tearDown(self):
+        self.onboard._http_get = self._saved_get
+        self.onboard.run_seeder = self._saved_seeder
+        self.onboard.db_env_present = self._saved_db_env
+
+    def _argv(self, tmp, apply=False):
+        argv = [
+            "--console", "Pokemon Fakeset",
+            "--set-name", "Fakeset",
+            "--release-date", "2026-01-01",
+            "--printed-total", "100",
+            "--language", "en",
+            "--report", os.path.join(tmp, "report.txt"),
+            "--min-rows", "5",
+        ]
+        if apply:
+            argv.append("--apply")
+        return argv
+
+    def test_agreeing_counts_pass_in_dry_run(self):
+        # Seeder reports sealed count = 1, job's own count = 1. Report
+        # should not carry the HARD FAIL banner.
+        self.onboard.run_seeder = lambda *a, **kw: (
+            0, "...\nSEEDER_SEALED_COUNT=1\nDRY RUN\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = self.onboard.main(self._argv(tmp))
+            self.assertEqual(rc, 0)
+            with open(os.path.join(tmp, "report.txt"), encoding="utf-8") as f:
+                report = f.read()
+        self.assertIn("OK: counts agree", report)
+        self.assertNotIn("HARD FAIL — seeder and onboarding job disagree", report)
+
+    def test_disagreeing_counts_show_hard_fail_banner_in_dry_run(self):
+        # Seeder reports sealed count = 42, job's own count = 1.
+        self.onboard.run_seeder = lambda *a, **kw: (
+            0, "...\nSEEDER_SEALED_COUNT=42\nDRY RUN\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = self.onboard.main(self._argv(tmp))
+            # Dry run returns 0 even with mismatch (banner only).
+            self.assertEqual(rc, 0)
+            with open(os.path.join(tmp, "report.txt"), encoding="utf-8") as f:
+                report = f.read()
+        self.assertIn("HARD FAIL — seeder and onboarding job disagree", report)
+        self.assertIn("onboard job sealed count: 1", report)
+        self.assertIn("seeder sealed count:      42", report)
+
+    def test_disagreeing_counts_abort_apply_before_real_seeder(self):
+        # Record every run_seeder call so we can prove the REAL seeder
+        # was never invoked when the dry-run comparison failed.
+        calls: list[tuple] = []
+        def _stub(csv_path, args, dry_run):
+            calls.append((dry_run,))
+            # First call (dry_run=True) returns a mismatched count;
+            # if the apply path ever reaches a second call we FAIL
+            # by returning a 1 that would blow up the report.
+            if dry_run:
+                return (0, "...\nSEEDER_SEALED_COUNT=999\nDRY RUN\n")
+            return (0, "unreachable")
+        self.onboard.run_seeder = _stub
+        # --apply requires GITHUB_ACTIONS=true and env-present. The
+        # setUp already stubs db_env_present → True.
+        saved_actions = os.environ.get("GITHUB_ACTIONS")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # --apply tries to write batch file in REPO_ROOT; point
+                # --batch-file at a temp location so we don't touch the
+                # real batches/ dir.
+                batch_tmp = os.path.join(tmp, "batch6.txt")
+                # choose_batch_file's validate requires repo-relative,
+                # but with --apply we normalise absolute to relative.
+                # Simplest: pass an explicit relative --batch-file.
+                argv = self._argv(tmp, apply=True) + [
+                    "--batch-file", "batches/batch6.txt",
+                ]
+                rc = self.onboard.main(argv)
+            # Exit code 8 is the sealed-mismatch abort.
+            self.assertEqual(rc, 8)
+            # Exactly one call — the dry run. The REAL seeder never ran.
+            self.assertEqual(calls, [(True,)])
+        finally:
+            if saved_actions is None:
+                os.environ.pop("GITHUB_ACTIONS", None)
+            else:
+                os.environ["GITHUB_ACTIONS"] = saved_actions
+
+
+class TestOnboardReportSections(unittest.TestCase):
+    """The onboard report must list, by name, (a) every row that will be
+    written as a sealed product and (b) every card with no plain number.
+    Both lists exist so a human can scan them and catch a classifier
+    regression at review time."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.onboard = _load("onboard_new_set", "onboard_new_set.py")
+
+    def setUp(self):
+        self._saved_get = self.onboard._http_get
+        self._saved_db_env = self.onboard.db_env_present
+        # 6 rows so the fixture clears --min-rows=5. Use low contiguous
+        # numeric #NNs so the INCOMPLETE guard does not fire on gaps:
+        #   #1 Pikachu #1           — plain numeric single
+        #   #2 Charizard #2         — plain numeric single
+        #   #3 Gengar #TG06         — Trainer Gallery (no plain number)
+        #   #4 Mew R/RGB            — no-# card (no plain number)
+        #   #5 Booster Box          — sealed (section (a) only)
+        #   #6 Elite Trainer Box    — sealed (section (a) only)
+        rows_html = ""
+        for i, name in enumerate([
+            "Pikachu #1", "Charizard #2", "Gengar #TG06", "Mew R/RGB",
+            "Booster Box", "Elite Trainer Box",
+        ], start=1):
+            rows_html += (
+                f"<tr id=\"product-{i}\"><td class=\"title\"><a>{name}</a></td>"
+                f"<td class=\"price numeric used_price\">"
+                f"<span class=\"js-price\">$1</span></td></tr>"
+            )
+        html = (
+            "<html><head><title>Pokemon Fakeset Card Prices</title></head>"
+            "<body><table id=\"games_table\"><tbody>"
+            + rows_html +
+            "</tbody></table></body></html>"
+        )
+        self.onboard._http_get = lambda url, _html=html: _html
+        self.onboard.db_env_present = lambda: False  # skip seeder dry run
+
+    def tearDown(self):
+        self.onboard._http_get = self._saved_get
+        self.onboard.db_env_present = self._saved_db_env
+
+    def test_section_a_lists_sealed_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [
+                "--console", "Pokemon Fakeset",
+                "--set-name", "Fakeset",
+                "--release-date", "2026-01-01",
+                "--printed-total", "100",
+                "--language", "en",
+                "--report", os.path.join(tmp, "report.txt"),
+                "--min-rows", "5",
+            ]
+            rc = self.onboard.main(argv)
+            self.assertEqual(rc, 0)
+            with open(os.path.join(tmp, "report.txt"), encoding="utf-8") as f:
+                report = f.read()
+        self.assertIn("(a) Rows that will be written as sealed products", report)
+        self.assertIn("Booster Box", report)
+        self.assertIn("Elite Trainer Box", report)
+        # Section (a) must not contain cards. "Pikachu #58",
+        # "Gengar #TG06" and "Mew R/RGB" are NOT sealed.
+        a_body = report.split("(a) Rows that will be written as sealed products")[1]
+        a_body = a_body.split("(b)")[0]
+        self.assertIn("Booster Box", a_body)
+        self.assertIn("Elite Trainer Box", a_body)
+        self.assertNotIn("Pikachu #58", a_body)
+        self.assertNotIn("Gengar #TG06", a_body)
+        self.assertNotIn("Mew R/RGB", a_body)
+
+    def test_section_b_lists_no_plain_number_cards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = [
+                "--console", "Pokemon Fakeset",
+                "--set-name", "Fakeset",
+                "--release-date", "2026-01-01",
+                "--printed-total", "100",
+                "--language", "en",
+                "--report", os.path.join(tmp, "report.txt"),
+                "--min-rows", "5",
+            ]
+            rc = self.onboard.main(argv)
+            self.assertEqual(rc, 0)
+            with open(os.path.join(tmp, "report.txt"), encoding="utf-8") as f:
+                report = f.read()
+        self.assertIn("(b) Cards with no plain numeric #NN", report)
+        # Trainer Gallery + no-# cards, NOT sealed product.
+        b_body = report.split("(b) Cards with no plain numeric #NN")[1]
+        # Section (b) ends at the next section start — which is either
+        # the DB cross-check or the warnings or the seeder section.
+        for stop in ("DB cross-check", "Warnings", "seed_set_cards.py",
+                     "Aborting"):
+            if stop in b_body:
+                b_body = b_body.split(stop)[0]
+                break
+        self.assertIn("Gengar #TG06", b_body)
+        self.assertIn("Mew R/RGB", b_body)
+        self.assertNotIn("Pikachu #58", b_body)  # has plain number
+        self.assertNotIn("Booster Box", b_body)  # sealed, in (a) not (b)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
