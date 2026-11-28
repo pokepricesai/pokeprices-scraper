@@ -1102,12 +1102,11 @@ class TestSealedCountSelfCheck(unittest.TestCase):
                 # --apply tries to write batch file in REPO_ROOT; point
                 # --batch-file at a temp location so we don't touch the
                 # real batches/ dir.
-                batch_tmp = os.path.join(tmp, "batch6.txt")
-                # choose_batch_file's validate requires repo-relative,
-                # but with --apply we normalise absolute to relative.
-                # Simplest: pass an explicit relative --batch-file.
+                # Also redirect the CSV out-dir to the temp folder so
+                # the --apply branch never writes into the real pc_csvs/.
                 argv = self._argv(tmp, apply=True) + [
                     "--batch-file", "batches/batch6.txt",
+                    "--out-dir", tmp,
                 ]
                 rc = self.onboard.main(argv)
             # Exit code 8 is the sealed-mismatch abort.
