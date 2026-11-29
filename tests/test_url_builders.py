@@ -434,5 +434,112 @@ class TestSeederSiteSlug(unittest.TestCase):
         self.assertNotIn("'", slug)
 
 
+class TestSeederSealedRule(unittest.TestCase):
+    """seed_set_cards.row_to_card — the --sealed-rule opt-in. The point
+    of these tests is to pin the exact names from the two practice runs
+    the fix was designed to catch:
+
+      * Pokemon Lost Origin — Trainer Gallery cards "#TG06" etc. Under
+        legacy rule the seeder wrote these as is_sealed=TRUE because
+        its CARD_NUMBER_RE requires leading digits; under keyword rule
+        they must be is_sealed=FALSE (and card_number=NULL, since the
+        seeder's numeric regex has not changed).
+
+      * Pokemon Japanese 30th Celebration — "Mew R/RGB" and
+        "Basic <type> Energy" names have no "#" marker. Under legacy
+        rule they were is_sealed=TRUE; under keyword rule they stay
+        is_sealed=FALSE because set_classifier.is_sealed_by_name does
+        not match them.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.seeder = _load("seeder", "seed_set_cards.py")
+
+    def _row(self, name, pc_id="1"):
+        return {"id": pc_id, "console-name": "Pokemon X", "product-name": name}
+
+    def _card(self, name, rule, **kw):
+        return self.seeder.row_to_card(
+            self._row(name), set_name="X", release_date=None,
+            printed_total=None, language="en", sealed_rule=rule, **kw,
+        )
+
+    # ---- keyword rule ----
+
+    def test_keyword_mew_rgb_is_not_sealed(self):
+        c = self._card("Mew R/RGB", "keyword")
+        self.assertFalse(c["is_sealed"])
+        self.assertIsNone(c["card_number"])
+        self.assertIsNone(c["card_number_display"])
+
+    def test_keyword_basic_fire_energy_is_not_sealed(self):
+        c = self._card("Basic Fire Energy", "keyword")
+        self.assertFalse(c["is_sealed"])
+        self.assertIsNone(c["card_number"])
+
+    def test_keyword_gengar_trainer_gallery_is_not_sealed(self):
+        c = self._card("Gengar #TG06", "keyword")
+        self.assertFalse(c["is_sealed"])
+        # Seeder numeric-only regex: TG06 is not pure-digit-leading
+        # so card_number stays NULL. This is unchanged from today.
+        self.assertIsNone(c["card_number"])
+
+    def test_keyword_booster_box_is_sealed(self):
+        c = self._card("Booster Box", "keyword")
+        self.assertTrue(c["is_sealed"])
+        self.assertIsNone(c["card_number"])
+
+    def test_keyword_futuristic_box_is_sealed(self):
+        # The sealed-keyword list contains "box" as a word-boundary
+        # token, so "Futuristic Box" matches.
+        c = self._card("Futuristic Box", "keyword")
+        self.assertTrue(c["is_sealed"])
+
+    def test_keyword_build_and_battle_stadium_is_sealed(self):
+        c = self._card("Build & Battle Stadium", "keyword")
+        self.assertTrue(c["is_sealed"])
+
+    def test_keyword_etb_pokemon_center_is_sealed(self):
+        c = self._card("Elite Trainer Box [Pokemon Center]", "keyword")
+        self.assertTrue(c["is_sealed"])
+
+    def test_keyword_giratina_v_is_numbered_card(self):
+        c = self._card("Giratina V #186", "keyword")
+        self.assertFalse(c["is_sealed"])
+        self.assertEqual(c["card_number"], "186")
+
+    # ---- legacy rule (default) — byte-for-byte unchanged ----
+
+    def test_legacy_default_mew_rgb_is_sealed(self):
+        c = self._card("Mew R/RGB", "legacy")
+        self.assertTrue(c["is_sealed"])
+
+    def test_legacy_default_basic_fire_energy_is_sealed(self):
+        c = self._card("Basic Fire Energy", "legacy")
+        self.assertTrue(c["is_sealed"])
+
+    def test_legacy_default_gengar_tg_is_sealed(self):
+        c = self._card("Gengar #TG06", "legacy")
+        self.assertTrue(c["is_sealed"])
+        self.assertIsNone(c["card_number"])
+
+    def test_legacy_default_booster_box_is_sealed(self):
+        c = self._card("Booster Box", "legacy")
+        self.assertTrue(c["is_sealed"])
+
+    def test_legacy_default_giratina_v_is_numbered_card(self):
+        c = self._card("Giratina V #186", "legacy")
+        self.assertFalse(c["is_sealed"])
+        self.assertEqual(c["card_number"], "186")
+
+    def test_default_is_legacy(self):
+        # Caller not specifying sealed_rule gets legacy behaviour.
+        row = self._row("Mew R/RGB")
+        c = self.seeder.row_to_card(row, set_name="X", release_date=None,
+                                     printed_total=None, language="en")
+        self.assertTrue(c["is_sealed"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
